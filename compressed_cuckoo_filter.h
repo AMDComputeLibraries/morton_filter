@@ -57,6 +57,10 @@ How To Cite:
 #include "compressed_cuckoo_config.h"
 #include "bf.h"
 
+#if defined(__SSE2__) || defined(__BMI2__)
+#include <x86intrin.h>
+#endif
+
 #ifndef INLINE
 #define INLINE __attribute__((always_inline)) inline
 #endif
@@ -681,24 +685,22 @@ namespace CompressedCuckoo{
     return sum & ((one << (_fullness_counter_width * (masked_count + one))) - one);
   }
  
+  static INLINE uint64_t mask_low_bits_u64(uint64_t val, uint64_t bits){
+#ifdef __BMI2__
+    return _bzhi_u64(val, static_cast<unsigned int>(bits));
+#else
+    return (bits >= 64) ? val : (val & ((1ULL << bits) - 1ULL));
+#endif
+  }
+
   template<uint64_t SIZE>
   INLINE std::array<counter_t, SIZE> exclusive_reduce_with_popcount64(
     const std::array<hash_t, SIZE>& block_ids, 
     const std::array<counter_t, SIZE>& counter_indexes) const{
-    constexpr uint64_t one = 1;
-    uint64_t counters;
     std::array<counter_t, SIZE> sums;
-
-    uint64_t popcount_mask = _popcount_masks[0];
     for(uint64_t i = 0; i < SIZE; i++){
-      memcpy(&counters, &_storage[block_ids[i]], sizeof(__uint64_t));
-      uint64_t mask = (one << (_fullness_counter_width * (counter_indexes[i])))
-        - one;
-      counters &= mask;
-      sums[i] = 0;
-      for(uint8_t j = 0; j < _fullness_counter_width; j++){
-        sums[i] += __builtin_popcountll(counters & (popcount_mask << j)) << j;
-      }
+      sums[i] = static_cast<counter_t>(
+        exclusive_reduce_with_popcount64(_storage[block_ids[i]], counter_indexes[i]));
     }
     return sums;
   }
@@ -707,55 +709,40 @@ namespace CompressedCuckoo{
   INLINE std::array<counter_t, SIZE> exclusive_reduce_with_popcount128(
     const std::array<hash_t, SIZE>& block_ids, 
     const std::array<counter_t, SIZE>& counter_indexes) const{
-    constexpr __uint128_t one = 1;
-    constexpr uint64_t uint64_max = ~(static_cast<uint64_t>(0)); 
-
-    std::array<__uint128_t, SIZE> counters;
     std::array<counter_t, SIZE> sums;
-
     for(uint64_t i = 0; i < SIZE; i++){
-      memcpy(&counters[i], &_storage[block_ids[i]], sizeof(__uint128_t));
-      __uint128_t mask = (one << (_fullness_counter_width * 
-        (counter_indexes[i]))) - one;
-      counters[i] &= mask;
-      sums[i] = 0;
-      __uint128_t popcount_mask128 = _popcount_masks128[0];
-      for(uint8_t j = 0; j < _fullness_counter_width; j++){
-        const uint64_t popcount_mask1 = popcount_mask128 & uint64_max;   
-        const uint64_t popcount_mask2 = popcount_mask128 >> 64;
-        sums[i] += __builtin_popcountll(counters[i] & popcount_mask1) << j;
-        sums[i] += __builtin_popcountll((counters[i] >> 64) & popcount_mask2) << j;
-        popcount_mask128 <<= 1;
-      } // This version that shifts the mask rather than precomputing it 
-        // at different offsets is a good deal faster.  Register pressure?
+      sums[i] = static_cast<counter_t>(
+        exclusive_reduce_with_popcount128(_storage[block_ids[i]], counter_indexes[i]));
     }
     return sums;
   }
 
   INLINE uint16_t exclusive_reduce_with_popcount128(const block_t& b, 
     uint8_t counter_index) const{
-    constexpr __uint128_t one = 1;
-    // Thanks to @asl for the bugfix https://github.com/AMDComputeLibraries/morton_filter/issues/2#issuecomment-568480311 
-    const uint64_t shift = _fullness_counter_width * counter_index;
-    const __uint128_t mask = shift == 128 ? __uint128_t(-1) : (one << shift) - one;
-    uint8_t sum = 0u;
-    __uint128_t counters;
-    memcpy(&counters, &b, sizeof(__uint128_t));
-    counters &= mask;
-   
-    constexpr uint64_t uint64_max = ~(static_cast<uint64_t>(0)); 
+    const uint64_t shift = static_cast<uint64_t>(_fullness_counter_width) * counter_index;
+    uint64_t lo, hi;
+    memcpy(&lo, &b, sizeof(uint64_t));
+    memcpy(&hi, reinterpret_cast<const uint8_t*>(&b) + sizeof(uint64_t), sizeof(uint64_t));
+    lo = mask_low_bits_u64(lo, shift);
+    hi = mask_low_bits_u64(hi, shift > 64 ? (shift - 64) : 0);
 
-    __uint128_t popcount_mask128 = _popcount_masks128[0]; // We shift this one.
+    if(_fullness_counter_width == 2){
+      constexpr uint64_t odd_bits = 0xAAAAAAAAAAAAAAAAULL;
+      return static_cast<uint16_t>(
+        __builtin_popcountll(lo) + __builtin_popcountll(lo & odd_bits) +
+        __builtin_popcountll(hi) + __builtin_popcountll(hi & odd_bits));
+    }
 
+    constexpr uint64_t uint64_max = ~(static_cast<uint64_t>(0));
+    uint16_t sum = 0u;
+    __uint128_t popcount_mask128 = _popcount_masks128[0];
     for(uint8_t i = 0; i < _fullness_counter_width; i++){
-      // Use __builtin_popcountll if GCC and not on an X86 system?
-      const uint64_t popcount_mask1 = popcount_mask128 & uint64_max;   
+      const uint64_t popcount_mask1 = popcount_mask128 & uint64_max;
       const uint64_t popcount_mask2 = popcount_mask128 >> 64;
-      sum += __builtin_popcountll(counters & popcount_mask1) << i;
-      sum += __builtin_popcountll((counters >> 64) & popcount_mask2) << i;
+      sum += (__builtin_popcountll(lo & popcount_mask1) +
+              __builtin_popcountll(hi & popcount_mask2)) << i;
       popcount_mask128 <<= 1;
-    } // This version that shifts the mask rather than precomputing it 
-      // at different offsets is a good deal faster.  Register pressure?
+    }
     return sum;
   }
 
@@ -764,26 +751,22 @@ namespace CompressedCuckoo{
   //UNROLL
   INLINE uint16_t exclusive_reduce_with_popcount64(const block_t& b, 
     uint8_t counter_index) const{
-    constexpr atom_t one = 1;
-    // Mask grabs all counters up to but excluding the counter 
-    // at counter_index.  Add 1 to counter_index in the 
-    // product to get the inclusive reduction.
-    const atom_t mask = (one << (_fullness_counter_width * counter_index)) - one;
-    uint8_t sum = 0u;
-    // FIXME: Assumes the counters are all in the first atom
-    // Replace with an appropriate read_many_cross as necessary
-    // Add necessary safety checks
-    atom_t counters = b[0] >> _fullness_counters_offset;
-    // Avoid the part of the reduction that we don't care 
-    // about.
-    counters &= mask;
+    const uint64_t shift = static_cast<uint64_t>(_fullness_counter_width) * counter_index;
+    uint64_t counters = mask_low_bits_u64(
+      static_cast<uint64_t>(b[0] >> _fullness_counters_offset), shift);
+
+    if(_fullness_counter_width == 2){
+      constexpr uint64_t odd_bits = 0xAAAAAAAAAAAAAAAAULL;
+      return static_cast<uint16_t>(
+        __builtin_popcountll(counters) + __builtin_popcountll(counters & odd_bits));
+    }
+
+    uint16_t sum = 0u;
     atom_t popcount_mask = _popcount_masks[0];
-    //#pragma unroll
     for(uint8_t i = 0; i < _fullness_counter_width; i++){
       sum += __builtin_popcountll(counters & popcount_mask) << i;
       popcount_mask <<= 1;
-    } // This version that shifts the mask rather than precomputing it 
-      // at different offsets is a good deal faster.  Register pressure?
+    }
     return sum;
   }
 
@@ -1303,6 +1286,41 @@ namespace CompressedCuckoo{
     // The main configuration.  I found this to give the best performance 
     // on large filters even though the loop count is variable. 
     if (t_comparison_method == FingerprintComparisonMethodEnum::VARIABLE_COUNT) {
+      constexpr bool byte_aligned_8bit_fp =
+        (_fingerprint_len_bits == 8) && (_fingerprint_offset % 8 == 0);
+      constexpr uint64_t block_bytes = _block_size_bits / 8;
+#ifdef __SSE2__
+      if (byte_aligned_8bit_fp && _slots_per_bucket >= 4 && _slots_per_bucket <= 15 &&
+          block_bytes >= 16) {
+        if (full_slots == 0) {
+          return _slots_per_bucket;
+        }
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(&_storage[block_id]);
+        const uint32_t pos = static_cast<uint32_t>((_fingerprint_offset / 8) + bucket_start_index);
+        constexpr uint32_t max_load_pos = static_cast<uint32_t>(block_bytes - 16);
+        const uint32_t load_pos = (pos <= max_load_pos) ? pos : max_load_pos;
+        const uint32_t shift = pos - load_pos;
+        const __m128i chunk = _mm_loadu_si128(
+          reinterpret_cast<const __m128i*>(base + load_pos));
+        const __m128i target = _mm_set1_epi8(static_cast<char>(fingerprint));
+        uint32_t eq_mask = static_cast<uint32_t>(
+          _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, target))) >> shift;
+        eq_mask &= (1u << full_slots) - 1u;
+        return eq_mask ? static_cast<hash_t>(31u - static_cast<uint32_t>(__builtin_clz(eq_mask)))
+                       : _slots_per_bucket;
+      }
+#endif
+      if (byte_aligned_8bit_fp) {
+        const uint8_t* fsa = reinterpret_cast<const uint8_t*>(&_storage[block_id]) +
+          (_fingerprint_offset / 8) + bucket_start_index;
+        const uint8_t fp8 = static_cast<uint8_t>(fingerprint);
+        for(uint8_t i = 0; i < full_slots; i++){
+          if(fp8 == fsa[i]){
+            match_index = i;
+          }
+        }
+        return match_index;
+      }
       // This loop executes a varying number of times.  
       // Check below for a version that doesn't.
       for(uint8_t i = 0; i < full_slots; i++){

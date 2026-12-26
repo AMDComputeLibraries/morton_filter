@@ -325,6 +325,19 @@ struct Block{ // Assuming block size is a multiple of atom_t's size in bytes
     INLINE atom_t read_cross(uint64_t raw_offset_bits, 
       uint64_t field_width_bits, uint64_t index) const{
       uint64_t global_index = index * field_width_bits + raw_offset_bits;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+      constexpr uint64_t block_bytes = block_size_bits / bytes_to_bits;
+      if(block_bytes >= sizeof(uint64_t) && field_width_bits <= 57){
+        const uint64_t byte_pos = global_index >> 3;
+        const uint64_t max_load_byte = block_bytes - sizeof(uint64_t);
+        const uint64_t load_byte = (byte_pos <= max_load_byte) ? byte_pos : max_load_byte;
+        const uint64_t bit_shift = global_index - (load_byte << 3);
+        uint64_t word;
+        memcpy(&word, reinterpret_cast<const uint8_t*>(_block_storage) + load_byte, sizeof(uint64_t));
+        const uint64_t read_mask_specific = (1ULL << field_width_bits) - 1ULL;
+        return static_cast<atom_t>((word >> bit_shift) & read_mask_specific);
+      }
+#endif
       // Get atom index of where the item is located.  It could be one or two 
       // atoms if the entry size is less than or equal to atom_size_bits.
       // If it's greater than an atom in size, then it could span more than 
@@ -417,40 +430,29 @@ struct Block{ // Assuming block size is a multiple of atom_t's size in bytes
       uint64_t field_width_bits, uint64_t index, atom_t item){
       uint64_t global_index = index * field_width_bits + raw_offset_bits;
       // Which atom to begin shifting at
-      uint8_t atom0 = global_index / atom_size_bits;
+      uint64_t atom0 = global_index / atom_size_bits;
       // The first atom is special.  Part shifts and part likely doesn't.
       // Grab the part that's going to shift 
-      uint8_t atom0_bit_offset = global_index % atom_size_bits;
+      uint64_t atom0_bit_offset = global_index % atom_size_bits;
+      const uint64_t rshift = atom_size_bits - field_width_bits;
 
-      Block<block_size_bits, entry_size_bits, atom_t> shifted_block = *this;
-      
-      for(uint64_t atom = 0; atom < atoms_per_block; atom++){
-        shifted_block._block_storage[atom] <<= field_width_bits;
+      // Shift atoms above atom0 in-place from high to low.
+      for(uint64_t atom = atoms_per_block - 1; atom > atom0; atom--){
+        _block_storage[atom] = (_block_storage[atom] << field_width_bits) |
+          (_block_storage[atom - 1] >> rshift);
       }
-      for(uint64_t atom = 1; atom < atoms_per_block; atom++){
-        shifted_block._block_storage[atom] |= _block_storage[atom - 1] >> (atom_size_bits - field_width_bits);
-      } 
-      //std::cout << "Block before shift: " << block_storage_as_bit_string(entry_size_bits)  << std::endl;
-      //std::cout << "Block after shift: " << shifted_block.block_storage_as_bit_string(entry_size_bits) << std::endl;
 
-      // Clear the entire atom
-      constexpr atom_t full_clear_mask = static_cast<atom_t>(0);
-      
-      // Preserve the entire atom
-      constexpr atom_t full_preserve_mask = ~full_clear_mask;
- 
-      // Only keep the part that doesn't move (everything to the right of the 
-      // the offset position
+      // Only keep the part that doesn't move (everything to the right of the
+      // offset position).
       atom_t atom0_read_mask = (static_cast<atom_t>(1) << atom0_bit_offset) - 
         static_cast<atom_t>(1);
-      for(uint64_t atom = 0; atom < atoms_per_block; atom++){
-        atom_t alternate_clear_mask = (atom == atom0) ? atom0_read_mask :
-          full_preserve_mask;
-        atom_t clear_mask = (atom > atom0) ? full_clear_mask : alternate_clear_mask;
-        atom_t atom_read_mask = ~clear_mask;
-        _block_storage[atom] &= clear_mask;
-        _block_storage[atom] |= ((atom_read_mask) & shifted_block._block_storage[atom]);
+      atom_t shifted_atom0 = _block_storage[atom0] << field_width_bits;
+      if(atom0 > 0){
+        shifted_atom0 |= _block_storage[atom0 - 1] >> rshift;
       }
+      _block_storage[atom0] = (_block_storage[atom0] & atom0_read_mask) |
+        (shifted_atom0 & ~atom0_read_mask);
+
       // Write the new element into position
       add_cross(raw_offset_bits, field_width_bits, index, item);
     }
@@ -476,46 +478,31 @@ struct Block{ // Assuming block size is a multiple of atom_t's size in bytes
       uint64_t field_width_bits, uint64_t index){
       uint64_t global_index = index * field_width_bits + raw_offset_bits;
       // Which atom to begin shifting at
-      uint8_t atom0 = global_index / atom_size_bits;
+      uint64_t atom0 = global_index / atom_size_bits;
       // The first atom is special.  Part shifts and part likely doesn't.
       // Grab the part that's going to shift 
-      uint8_t atom0_bit_offset = global_index % atom_size_bits;
+      uint64_t atom0_bit_offset = global_index % atom_size_bits;
+      const uint64_t lshift = atom_size_bits - field_width_bits;
 
-      Block<block_size_bits, entry_size_bits, atom_t> shifted_block = *this;
-     
-      // Shift right 
-      for(uint64_t atom = 0; atom < atoms_per_block; atom++){
-        shifted_block._block_storage[atom] >>= field_width_bits;
-      }
-      // this -> _block_storage[atom]'s low order bits needed to OR'ed into
-      // shifted_block._block_starge[atom - 1]'s high order bits
-      for(uint64_t atom = 1; atom < atoms_per_block; atom++){
-        shifted_block._block_storage[atom - 1] |= _block_storage[atom] << (atom_size_bits - field_width_bits);
-      } 
-      //std::cout << "Block before shift: " << block_storage_as_bit_string(entry_size_bits)  << std::endl;
-      //std::cout << "Block after shift: " << shifted_block.block_storage_as_bit_string(entry_size_bits) << std::endl;
-
-      // What follows is a merge operation that is exactly the same as 
-      // what appears in add_cross_left_displace
-      // ***** START OF MERGE ****
-      // Clear the entire atom
-      constexpr atom_t full_clear_mask = static_cast<atom_t>(0);
-      
-      // Preserve the entire atom
-      constexpr atom_t full_preserve_mask = ~full_clear_mask;
- 
-      // Only keep the part that doesn't move (everything to the right of the 
-      // the offset position
+      // Only keep the part that doesn't move (everything to the right of the
+      // offset position).
       atom_t atom0_read_mask = (static_cast<atom_t>(1) << atom0_bit_offset) - 
         static_cast<atom_t>(1);
-      for(uint64_t atom = 0; atom < atoms_per_block; atom++){
-        atom_t alternate_clear_mask = (atom == atom0) ? atom0_read_mask :
-          full_preserve_mask;
-        atom_t clear_mask = (atom > atom0) ? full_clear_mask : alternate_clear_mask;
-        atom_t atom_read_mask = ~clear_mask;
-        _block_storage[atom] &= clear_mask;
-        _block_storage[atom] |= ((atom_read_mask) & shifted_block._block_storage[atom]);
-      } // **** END OF MERGE ****
+      atom_t shifted_atom0 = _block_storage[atom0] >> field_width_bits;
+      if(atom0 + 1 < atoms_per_block){
+        shifted_atom0 |= _block_storage[atom0 + 1] << lshift;
+      }
+      _block_storage[atom0] = (_block_storage[atom0] & atom0_read_mask) |
+        (shifted_atom0 & ~atom0_read_mask);
+
+      // Shift atoms above atom0 in-place from low to high.
+      for(uint64_t atom = atom0 + 1; atom + 1 < atoms_per_block; atom++){
+        _block_storage[atom] = (_block_storage[atom] >> field_width_bits) |
+          (_block_storage[atom + 1] << lshift);
+      }
+      if(atom0 + 1 < atoms_per_block){
+        _block_storage[atoms_per_block - 1] >>= field_width_bits;
+      }
     }
 
     // Zeroes bits from index raw_offset_bits to raw_offset_bits + len_in_bits - 1
